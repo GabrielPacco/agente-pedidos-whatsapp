@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Distribuidora Misti · Pedidos por chat</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #efeae2; display: flex; gap: 16px; padding: 16px; }
+  .chat { flex: 1; max-width: 480px; background: #fff; border-radius: 10px; display: flex; flex-direction: column; height: 92vh; }
+  header { background: #075e54; color: #fff; padding: 12px 16px; border-radius: 10px 10px 0 0; }
+  #mensajes { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .m { max-width: 80%; padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; line-height: 1.35; }
+  .cliente { align-self: flex-end; background: #d9fdd3; }
+  .bot { align-self: flex-start; background: #f0f0f0; }
+  form { display: flex; gap: 8px; padding: 10px; border-top: 1px solid #ddd; }
+  input { flex: 1; padding: 10px; border: 1px solid #ccc; border-radius: 20px; }
+  button { padding: 10px 16px; border: 0; border-radius: 20px; background: #075e54; color: #fff; cursor: pointer; }
+  .panel { flex: 1; background: #fff; border-radius: 10px; padding: 12px 16px; height: 88vh; overflow-y: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  td, th { border-bottom: 1px solid #eee; padding: 6px; text-align: left; }
+</style>
+</head>
+<body>
+  <div class="chat">
+    <header><b>Distribuidora Misti</b><br><small>Asistente de pedidos</small></header>
+    <div id="mensajes"></div>
+    <form id="f">
+      <input id="t" placeholder="Ej.: ¿a cuánto el arroz de 5 kg?" autocomplete="off" required>
+      <button>Enviar</button>
+    </form>
+  </div>
+  <div class="panel">
+    <h3>Pedidos registrados</h3>
+    <table><thead><tr><th>#</th><th>Cliente</th><th>Total (S/)</th><th>Estado</th><th>Fecha</th></tr></thead>
+    <tbody id="pedidos"></tbody></table>
+  </div>
+<script>
+  const telefono = "51900000001"; // cliente de prueba
+  const box = document.getElementById("mensajes");
+  function agregar(texto, clase) {
+    const d = document.createElement("div");
+    d.className = "m " + clase; d.textContent = texto;
+    box.appendChild(d); box.scrollTop = box.scrollHeight;
+  }
+  // El nombre del cliente lo escribe el usuario: se escapa para evitar XSS.
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  async function cargarPedidos() {
+    const filas = await (await fetch("/pedidos")).json();
+    document.getElementById("pedidos").innerHTML = filas.map(p =>
+      `<tr><td>${p.id}</td><td>${esc(p.cliente)}</td><td>${p.total.toFixed(2)}</td><td>${esc(p.estado)}</td><td>${esc(p.creado_en)}</td></tr>`).join("");
+  }
+  document.getElementById("f").addEventListener("submit", async e => {
+    e.preventDefault();
+    const t = document.getElementById("t"); const mensaje = t.value; t.value = "";
+    agregar(mensaje, "cliente");
+    agregar("escribiendo…", "bot");
+    const r = await fetch("/chat", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ telefono, mensaje }) });
+    box.lastChild.remove();
+    agregar(r.ok ? (await r.json()).respuesta : "Error del servidor", "bot");
+    cargarPedidos();
+  });
+  cargarPedidos();
+</script>
+</body>
+</html>
