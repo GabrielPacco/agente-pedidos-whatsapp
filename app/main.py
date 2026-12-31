@@ -4,16 +4,20 @@ import hmac
 import logging
 import os
 from pathlib import Path
+from typing import Annotated
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from . import db
+from . import db, historial
 from .agent import Agente
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+for ruidoso in ("httpx", "httpx2"):
+    logging.getLogger(ruidoso).setLevel(logging.WARNING)
+log = logging.getLogger("api")
 
 app = FastAPI(title="Agente de pedidos por WhatsApp")
 con = db.conectar(os.getenv("DB_PATH", db.DB_PATH))
@@ -26,31 +30,71 @@ WA_PHONE_NUMBER_ID = os.getenv("WA_PHONE_NUMBER_ID", "")
 WA_APP_SECRET = os.getenv("WA_APP_SECRET", "")
 GRAPH_VERSION = os.getenv("GRAPH_API_VERSION", "v21.0")  # revisa la versión vigente en la doc de Meta
 
+# El chat web y el panel no piden contraseña: son para la demo en tu PC. Con WhatsApp
+# conectado el servidor queda expuesto a internet, así que se apagan solos.
+DEMO_WEB = os.getenv("DEMO_WEB", "0" if WA_TOKEN else "1") == "1"
+
+
+def solo_demo() -> None:
+    if not DEMO_WEB:
+        raise HTTPException(status_code=404)
+
+
+demo = APIRouter(dependencies=[Depends(solo_demo)])
+
+Telefono = Annotated[str, Field(min_length=6, max_length=20)]
+
 
 class MensajeChat(BaseModel):
-    telefono: str = Field(min_length=6, max_length=20)
+    telefono: Telefono
     mensaje: str = Field(min_length=1, max_length=2000)
 
 
-@app.get("/")
+def consultar(sql: str) -> list[dict]:
+    with db.candado:
+        return [dict(f) for f in con.execute(sql)]
+
+
+@demo.get("/")
 def chat_web():
     return FileResponse(Path(__file__).parent / "static" / "index.html")
 
 
-@app.post("/chat")
+@demo.post("/chat")
 def chat(m: MensajeChat):
     return {"respuesta": agente.responder(m.telefono, m.mensaje)}
 
 
-@app.get("/productos")
+@demo.get("/chat/{telefono}")
+def ver_chat(telefono: Telefono):
+    return historial.visible(con, telefono)
+
+
+@demo.delete("/chat/{telefono}")
+def nueva_conversacion(telefono: Telefono):
+    historial.cerrar(con, telefono)
+    return {"ok": True}
+
+
+@demo.get("/productos")
 def productos():
-    return [dict(f) for f in con.execute("SELECT * FROM productos ORDER BY nombre")]
+    return consultar("SELECT * FROM productos ORDER BY nombre")
 
 
-@app.get("/pedidos")
-def pedidos():
-    filas = con.execute("SELECT * FROM pedidos ORDER BY id DESC").fetchall()
-    return [dict(f) for f in filas]
+@demo.get("/panel")
+def panel():
+    """Todo lo que muestra el panel de la demo, en una sola consulta."""
+    return {
+        "pedidos": consultar(
+            "SELECT p.*, (SELECT group_concat(i.cantidad || ' x ' || pr.nombre, ', ') FROM pedido_items i "
+            "JOIN productos pr ON pr.sku = i.sku WHERE i.pedido_id = p.id) AS detalle "
+            "FROM pedidos p ORDER BY p.id DESC LIMIT 20"),
+        "escalamientos": consultar("SELECT * FROM escalamientos ORDER BY id DESC LIMIT 20"),
+        "llamadas": consultar("SELECT * FROM llamadas ORDER BY id DESC LIMIT 20"),
+    }
+
+
+app.include_router(demo)
 
 
 # --- WhatsApp Cloud API ----------------------------------------------------
@@ -68,34 +112,47 @@ def verificar_webhook(
 
 
 def firma_valida(cuerpo: bytes, firma: str) -> bool:
-    if not WA_APP_SECRET:  # en desarrollo local se puede omitir
-        return True
+    if not WA_APP_SECRET:
+        # Solo se omite en local; con WhatsApp conectado, sin secreto no se acepta nada.
+        return not WA_TOKEN
     esperada = "sha256=" + hmac.new(WA_APP_SECRET.encode(), cuerpo, hashlib.sha256).hexdigest()
     return hmac.compare_digest(esperada, firma or "")
 
 
-def extraer_mensajes(payload: dict) -> list[tuple[str, str]]:
-    """Devuelve [(telefono, texto)] de los mensajes de texto del payload de Meta."""
+def extraer_mensajes(payload: dict) -> list[dict]:
+    """Devuelve id, teléfono y texto de cada mensaje. Audios, fotos, etc. llegan con texto None."""
     salida = []
     for entrada in payload.get("entry", []):
         for cambio in entrada.get("changes", []):
             for msg in cambio.get("value", {}).get("messages", []):
-                if msg.get("type") == "text":
-                    salida.append((msg["from"], msg["text"]["body"]))
+                texto = msg["text"]["body"] if msg.get("type") == "text" else None
+                salida.append({"id": msg["id"], "telefono": msg["from"], "texto": texto})
     return salida
 
 
-def procesar_y_responder(telefono: str, texto: str) -> None:
-    respuesta = agente.responder(telefono, texto)
+def es_nuevo(id_mensaje: str) -> bool:
+    """Registra el mensaje; False si ya se había recibido (Meta reenvía si hay demoras)."""
+    with db.candado, con:
+        return con.execute("INSERT OR IGNORE INTO recibidos (id) VALUES (?)", (id_mensaje,)).rowcount == 1
+
+
+def procesar_y_responder(telefono: str, texto: str | None) -> None:
+    if texto is None:
+        respuesta = "Por ahora solo puedo leer mensajes de texto. ¿Me lo escribes, por favor?"
+    else:
+        respuesta = agente.responder(telefono, texto)
     if not (WA_TOKEN and WA_PHONE_NUMBER_ID):
-        logging.info("WhatsApp no configurado; respuesta para %s: %s", telefono, respuesta)
+        log.info("WhatsApp no configurado; respuesta: %s", respuesta)
         return
-    httpx.post(
-        f"https://graph.facebook.com/{GRAPH_VERSION}/{WA_PHONE_NUMBER_ID}/messages",
-        headers={"Authorization": f"Bearer {WA_TOKEN}"},
-        json={"messaging_product": "whatsapp", "to": telefono, "type": "text", "text": {"body": respuesta}},
-        timeout=20,
-    ).raise_for_status()
+    try:
+        httpx.post(
+            f"https://graph.facebook.com/{GRAPH_VERSION}/{WA_PHONE_NUMBER_ID}/messages",
+            headers={"Authorization": f"Bearer {WA_TOKEN}"},
+            json={"messaging_product": "whatsapp", "to": telefono, "type": "text", "text": {"body": respuesta}},
+            timeout=20,
+        ).raise_for_status()
+    except httpx.HTTPError as e:
+        log.error("no se pudo enviar la respuesta por WhatsApp: %s", e)
 
 
 @app.post("/webhook")
@@ -105,6 +162,7 @@ async def recibir_webhook(request: Request, tareas: BackgroundTasks):
         raise HTTPException(status_code=401, detail="Firma inválida")
     # Se responde 200 de inmediato y el agente trabaja en segundo plano:
     # si Meta no recibe 200 rápido, reenvía el mensaje.
-    for telefono, texto in extraer_mensajes(await request.json()):
-        tareas.add_task(procesar_y_responder, telefono, texto)
+    for m in extraer_mensajes(await request.json()):
+        if es_nuevo(m["id"]):
+            tareas.add_task(procesar_y_responder, m["telefono"], m["texto"])
     return {"ok": True}

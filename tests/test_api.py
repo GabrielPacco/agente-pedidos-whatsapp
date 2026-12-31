@@ -1,5 +1,16 @@
+import hashlib
+import hmac
+import json
+
 import pytest
 from fastapi.testclient import TestClient
+
+
+def payload_de_meta():
+    return {"entry": [{"changes": [{"value": {"messages": [
+        {"id": "wamid.1", "from": "51911111111", "type": "text", "text": {"body": "precio del aceite"}},
+        {"id": "wamid.2", "from": "51911111111", "type": "audio", "audio": {}},
+    ]}}]}]}
 
 
 @pytest.fixture
@@ -36,8 +47,35 @@ def test_verificacion_webhook(cliente):
 
 def test_extraer_mensajes_de_payload_de_meta(cliente):
     _, main = cliente
-    payload = {"entry": [{"changes": [{"value": {"messages": [
-        {"from": "51911111111", "type": "text", "text": {"body": "precio del aceite"}},
-        {"from": "51911111111", "type": "image", "image": {}},
-    ]}}]}]}
-    assert main.extraer_mensajes(payload) == [("51911111111", "precio del aceite")]
+    assert main.extraer_mensajes(payload_de_meta()) == [
+        {"id": "wamid.1", "telefono": "51911111111", "texto": "precio del aceite"},
+        {"id": "wamid.2", "telefono": "51911111111", "texto": None},
+    ]
+
+
+def test_webhook_no_procesa_dos_veces_el_mismo_mensaje(cliente, monkeypatch):
+    c, main = cliente
+    vistos = []
+    monkeypatch.setattr(main, "procesar_y_responder", lambda tel, txt: vistos.append(txt))
+    for _ in range(2):  # Meta reenvía
+        assert c.post("/webhook", json=payload_de_meta()).status_code == 200
+    assert vistos == ["precio del aceite", None]
+
+
+def test_webhook_exige_firma_si_whatsapp_esta_conectado(cliente, monkeypatch):
+    c, main = cliente
+    cuerpo = json.dumps({"entry": []}).encode()
+    monkeypatch.setattr(main, "WA_TOKEN", "token")
+    assert c.post("/webhook", content=cuerpo).status_code == 401  # sin secreto no se acepta nada
+    monkeypatch.setattr(main, "WA_APP_SECRET", "clave")
+    assert c.post("/webhook", content=cuerpo, headers={"X-Hub-Signature-256": "sha256=mala"}).status_code == 401
+    firma = "sha256=" + hmac.new(b"clave", cuerpo, hashlib.sha256).hexdigest()
+    assert c.post("/webhook", content=cuerpo, headers={"X-Hub-Signature-256": firma}).status_code == 200
+
+
+def test_panel_y_chat_web_se_apagan_fuera_de_la_demo(cliente, monkeypatch):
+    c, main = cliente
+    assert c.get("/panel").status_code == 200
+    monkeypatch.setattr(main, "DEMO_WEB", False)
+    assert c.get("/panel").status_code == 404
+    assert c.post("/chat", json={"telefono": "51900000001", "mensaje": "hola"}).status_code == 404

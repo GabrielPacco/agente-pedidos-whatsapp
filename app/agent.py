@@ -8,12 +8,17 @@ cada llamada a herramienta y para poder explicarlo paso a paso en una entrevista
   3. Se devuelven TODOS los tool_result en un solo mensaje de usuario.
   4. Se repite hasta que Claude responda con texto (end_turn).
 """
+import hashlib
+import json
 import logging
 import os
 import sqlite3
+import threading
 from datetime import date
 
-from . import tools
+import anthropic
+
+from . import historial, tools
 
 log = logging.getLogger("agente")
 
@@ -28,45 +33,81 @@ Cómo trabajas:
 - Para cotizar, usa buscar_productos y muestra nombre, precio en soles y si hay stock.
 - Antes de usar crear_pedido, resume los productos, cantidades y el total, pide el nombre del cliente o de su bodega y espera un "sí" explícito.
 - Si no hay stock suficiente, dilo y ofrece una alternativa de la misma categoría.
-- Si piden algo fuera de pedidos (reclamos, créditos, devoluciones), indica que un asesor humano los contactará.
+- Horarios, reparto, envío, pagos, crédito y devoluciones: responde solo con lo que devuelva consultar_politicas. Si no aparece ahí, di que no tienes el dato y ofrece un asesor.
+- Usa escalar_a_asesor para reclamos, solicitudes de crédito o cuando pidan hablar con una persona. No digas que un asesor escribirá si no la usaste.
+
+Cada mensaje del cliente llega precedido por la fecha del día, que agrega el sistema.
 """
+
+PROBLEMA = "Disculpa, tuve un problema técnico. ¿Me escribes de nuevo en un momento?"
+
+# Si cambia algo de esto, las conversaciones guardadas no se pueden continuar.
+VERSION = hashlib.sha256(json.dumps([MODELO, SYSTEM, tools.DEFINICIONES]).encode()).hexdigest()[:16]
+
+
+def a_dict(bloque) -> dict:
+    """Convierte un bloque de la respuesta a JSON sin perder ni agregar campos."""
+    return bloque.to_dict() if hasattr(bloque, "to_dict") else dict(vars(bloque))
 
 
 class Agente:
     def __init__(self, con: sqlite3.Connection, cliente_api=None):
         self.con = con
         self._cliente = cliente_api
-        self.historiales: dict[str, list] = {}  # teléfono -> mensajes
+        self._turnos: dict[str, threading.Lock] = {}
 
     @property
     def cliente(self):
-        # Import diferido: los tests usan un cliente falso y no necesitan el SDK.
         if self._cliente is None:
-            import anthropic  # ant auth login o ANTHROPIC_API_KEY
-
-            self._cliente = anthropic.Anthropic()
+            # ant auth login o ANTHROPIC_API_KEY. El SDK ya reintenta los fallos pasajeros.
+            self._cliente = anthropic.Anthropic(timeout=60)
         return self._cliente
 
     def responder(self, telefono: str, texto: str) -> str:
-        mensajes = self.historiales.setdefault(telefono, [])
-        mensajes.append({"role": "user", "content": texto})
+        # Un mensaje a la vez por cliente: si manda dos seguidos, el segundo espera.
+        with self._turnos.setdefault(telefono, threading.Lock()):
+            try:
+                return self._responder(telefono, texto)
+            except anthropic.AnthropicError as e:
+                # Lo ya guardado se conserva: si el pedido alcanzó a registrarse, el
+                # próximo mensaje lo encuentra en el historial y no se duplica.
+                log.error("falló la API de Claude: %s: %s", type(e).__name__, e)
+                return PROBLEMA
+
+    def _llamar(self, mensajes: list[dict]):
+        resp = self.cliente.beta.messages.create(
+            model=MODELO,
+            max_tokens=16000,
+            system=SYSTEM,
+            tools=tools.DEFINICIONES,
+            messages=mensajes,
+            # Lo que no cambia (prompt, herramientas e historial) se lee de caché.
+            cache_control={"type": "ephemeral"},
+            # Chat de atención: effort bajo basta y responde más rápido.
+            output_config={"effort": "low"},
+            # Si el modelo rechaza la solicitud por política, el servidor la
+            # reintenta con otro modelo dentro de la misma llamada.
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        )
+        uso = getattr(resp, "usage", None)
+        if uso:
+            log.info("tokens entrada=%s cache_escrita=%s cache_leida=%s salida=%s", uso.input_tokens,
+                     uso.cache_creation_input_tokens, uso.cache_read_input_tokens, uso.output_tokens)
+        return resp
+
+    def _responder(self, telefono: str, texto: str) -> str:
+        conv = historial.abrir(self.con, telefono, VERSION)
+        # La fecha va en el mensaje y no en SYSTEM: si SYSTEM cambiara a medianoche,
+        # invalidaría la caché y la conversación en curso.
+        historial.agregar(self.con, conv, {"role": "user", "content": [
+            {"type": "text", "text": f"[Fecha: {date.today().isoformat()}]\n"},
+            {"type": "text", "text": texto},
+        ]})
 
         for paso in range(MAX_PASOS):
-            resp = self.cliente.beta.messages.create(
-                model=MODELO,
-                max_tokens=16000,
-                system=SYSTEM + f"\nFecha de hoy: {date.today().isoformat()}.",
-                tools=tools.DEFINICIONES,
-                messages=mensajes,
-                # Chat de atención: effort bajo basta y responde más rápido.
-                output_config={"effort": "low"},
-                # Si el modelo rechaza la solicitud por política, el servidor la
-                # reintenta con otro modelo dentro de la misma llamada.
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-            )
-            # Se guarda el contenido completo (no solo el texto), tal como llegó.
-            mensajes.append({"role": "assistant", "content": resp.content})
+            resp = self._llamar(historial.leer(self.con, conv))
+            asistente = {"role": "assistant", "content": [a_dict(b) for b in resp.content]}
 
             if resp.stop_reason == "tool_use":
                 resultados = []
@@ -74,23 +115,32 @@ class Agente:
                     if bloque.type != "tool_use":
                         continue
                     contenido, es_error = tools.ejecutar(self.con, telefono, bloque.name, bloque.input)
-                    log.info("paso=%s herramienta=%s entrada=%s error=%s", paso, bloque.name, bloque.input, es_error)
+                    log.info("paso=%s herramienta=%s error=%s", paso, bloque.name, es_error)
                     resultados.append({
                         "type": "tool_result",
                         "tool_use_id": bloque.id,
                         "content": contenido,
                         "is_error": es_error,
                     })
-                mensajes.append({"role": "user", "content": resultados})
+                # Juntos: un tool_use guardado sin su resultado rompería la conversación.
+                historial.agregar(self.con, conv, asistente, {"role": "user", "content": resultados})
                 continue
 
+            if resp.stop_reason == "end_turn":
+                texto_final = "".join(b.text for b in resp.content if b.type == "text").strip()
+                if texto_final:
+                    historial.agregar(self.con, conv, asistente)
+                return texto_final or "Disculpa, ¿me repites tu consulta?"
+
             if resp.stop_reason == "refusal":
-                return "Disculpa, no puedo ayudarte con eso. Un asesor te escribirá pronto."
+                # Si se dejara abierta, el mensaje rechazado se reenviaría en cada turno.
+                historial.cerrar(self.con, telefono)
+                return "Disculpa, no puedo ayudarte con eso. ¿Te ayudo con algún pedido?"
 
-            texto_final = "".join(b.text for b in resp.content if b.type == "text").strip()
-            if resp.stop_reason == "max_tokens":
-                log.warning("respuesta cortada por max_tokens")
-            return texto_final or "Disculpa, ¿me repites tu consulta?"
+            # max_tokens u otro corte: la respuesta está incompleta, no se guarda ni se ejecuta.
+            log.warning("respuesta incompleta: stop_reason=%s", resp.stop_reason)
+            return PROBLEMA
 
-        log.error("se alcanzó MAX_PASOS para %s", telefono)
-        return "Tuve un problema procesando tu pedido. Un asesor te escribirá en breve."
+        log.error("se alcanzó MAX_PASOS")
+        tools.ejecutar(self.con, telefono, "escalar_a_asesor", {"motivo": "El asistente no pudo completar la consulta."})
+        return "Tuve un problema procesando tu pedido. Ya avisé a un asesor para que te escriba."

@@ -5,62 +5,118 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Distribuidora Misti · Pedidos por chat</title>
 <style>
-  body { font-family: system-ui, sans-serif; margin: 0; background: #efeae2; display: flex; gap: 16px; padding: 16px; }
-  .chat { flex: 1; max-width: 480px; background: #fff; border-radius: 10px; display: flex; flex-direction: column; height: 92vh; }
-  header { background: #075e54; color: #fff; padding: 12px 16px; border-radius: 10px 10px 0 0; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; margin: 0; background: #e6e1d8; color: #1c2b28; display: flex; gap: 16px; padding: 16px; height: 100dvh; }
+  .chat { flex: 0 1 460px; background: #efeae2; border-radius: 10px; display: flex; flex-direction: column; overflow: hidden; }
+  header { background: #075e54; color: #fff; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; }
+  header button { background: transparent; border: 1px solid #ffffff80; padding: 6px 12px; font-size: 13px; }
   #mensajes { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
-  .m { max-width: 80%; padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; line-height: 1.35; }
+  .m { max-width: 82%; padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; line-height: 1.4; overflow-wrap: anywhere; }
   .cliente { align-self: flex-end; background: #d9fdd3; }
-  .bot { align-self: flex-start; background: #f0f0f0; }
-  form { display: flex; gap: 8px; padding: 10px; border-top: 1px solid #ddd; }
-  input { flex: 1; padding: 10px; border: 1px solid #ccc; border-radius: 20px; }
-  button { padding: 10px 16px; border: 0; border-radius: 20px; background: #075e54; color: #fff; cursor: pointer; }
-  .panel { flex: 1; background: #fff; border-radius: 10px; padding: 12px 16px; height: 88vh; overflow-y: auto; }
+  .bot { align-self: flex-start; background: #fff; }
+  .espera { color: #5b6b67; font-style: italic; }
+  #ideas { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 10px; }
+  #ideas button { background: #fff; color: #075e54; border: 1px solid #075e5455; padding: 6px 12px; font-size: 13px; }
+  form { display: flex; gap: 8px; padding: 10px; background: #f6f5f3; }
+  input { flex: 1; min-width: 0; padding: 10px 14px; border: 1px solid #c5c9c7; border-radius: 20px; font: inherit; }
+  button { padding: 10px 16px; border: 0; border-radius: 20px; background: #075e54; color: #fff; cursor: pointer; font: inherit; }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid #0a8f7f; outline-offset: 2px; }
+  .panel { flex: 1; min-width: 0; background: #fff; border-radius: 10px; padding: 4px 20px 20px; overflow-y: auto; }
+  h2 { font-size: 16px; margin: 20px 0 6px; }
   table { border-collapse: collapse; width: 100%; font-size: 14px; }
-  td, th { border-bottom: 1px solid #eee; padding: 6px; text-align: left; }
+  td, th { border-bottom: 1px solid #e8ebea; padding: 7px 8px 7px 0; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+  th { font-weight: 600; color: #5b6b67; font-size: 13px; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .vacio { color: #5b6b67; font-size: 14px; }
+  .error { color: #a12a1c; }
+  @media (max-width: 800px) {
+    body { flex-direction: column; height: auto; padding: 8px; }
+    .chat { flex: none; height: 82dvh; }
+  }
 </style>
 </head>
 <body>
-  <div class="chat">
-    <header><b>Distribuidora Misti</b><br><small>Asistente de pedidos</small></header>
-    <div id="mensajes"></div>
+  <main class="chat">
+    <header><div><b>Distribuidora Misti</b><br><small>Asistente de pedidos</small></div>
+      <button id="nueva" type="button">Nueva conversación</button></header>
+    <div id="mensajes" aria-live="polite"></div>
+    <div id="ideas"></div>
     <form id="f">
-      <input id="t" placeholder="Ej.: ¿a cuánto el arroz de 5 kg?" autocomplete="off" required>
-      <button>Enviar</button>
+      <input id="t" aria-label="Mensaje" placeholder="Escribe un mensaje" autocomplete="off" maxlength="2000" required>
+      <button id="enviar">Enviar</button>
     </form>
-  </div>
-  <div class="panel">
-    <h3>Pedidos registrados</h3>
-    <table><thead><tr><th>#</th><th>Cliente</th><th>Total (S/)</th><th>Estado</th><th>Fecha</th></tr></thead>
-    <tbody id="pedidos"></tbody></table>
-  </div>
+  </main>
+  <aside class="panel">
+    <h2>Pedidos registrados</h2><div id="pedidos"></div>
+    <h2>Casos para un asesor</h2><div id="escalamientos"></div>
+    <h2>Qué consultó el agente</h2><div id="llamadas"></div>
+  </aside>
 <script>
   const telefono = "51900000001"; // cliente de prueba
-  const box = document.getElementById("mensajes");
+  const $ = id => document.getElementById(id);
+  const box = $("mensajes");
+  const IDEAS = ["¿A cuánto los arroces de 5 kilos?", "¿Reparten en Cayma y cuánto cuesta el envío?", "¿Tienen atun?", "Quiero hacer un reclamo"];
+
   function agregar(texto, clase) {
     const d = document.createElement("div");
     d.className = "m " + clase; d.textContent = texto;
     box.appendChild(d); box.scrollTop = box.scrollHeight;
+    return d;
   }
-  // El nombre del cliente lo escribe el usuario: se escapa para evitar XSS.
-  const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-  async function cargarPedidos() {
-    const filas = await (await fetch("/pedidos")).json();
-    document.getElementById("pedidos").innerHTML = filas.map(p =>
-      `<tr><td>${p.id}</td><td>${esc(p.cliente)}</td><td>${p.total.toFixed(2)}</td><td>${esc(p.estado)}</td><td>${esc(p.creado_en)}</td></tr>`).join("");
+  // Los datos los escribe el cliente: se ponen con textContent para evitar XSS.
+  function tabla(id, filas, columnas, vacio) {
+    const t = document.createElement("table"), cab = t.createTHead().insertRow(), cuerpo = t.createTBody();
+    for (const [titulo, , clase] of columnas) {
+      const th = document.createElement("th"); th.textContent = titulo; th.className = clase || ""; cab.append(th);
+    }
+    for (const f of filas) {
+      const tr = cuerpo.insertRow();
+      for (const [, valor, clase] of columnas) { const td = tr.insertCell(); td.textContent = valor(f); td.className = clase || ""; }
+      if (f.error) tr.className = "error";
+    }
+    const p = document.createElement("p"); p.className = "vacio"; p.textContent = vacio;
+    $(id).replaceChildren(filas.length ? t : p);
   }
-  document.getElementById("f").addEventListener("submit", async e => {
-    e.preventDefault();
-    const t = document.getElementById("t"); const mensaje = t.value; t.value = "";
-    agregar(mensaje, "cliente");
-    agregar("escribiendo…", "bot");
-    const r = await fetch("/chat", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ telefono, mensaje }) });
-    box.lastChild.remove();
-    agregar(r.ok ? (await r.json()).respuesta : "Error del servidor", "bot");
-    cargarPedidos();
-  });
-  cargarPedidos();
+  const entrada = f => {
+    const e = JSON.parse(f.entrada);
+    return e.items ? e.items.map(i => `${i.cantidad} x ${i.sku}`).join(", ") : Object.values(e).join(", ");
+  };
+  async function cargarPanel() {
+    const r = await fetch("/panel"); if (!r.ok) return;
+    const d = await r.json();
+    tabla("pedidos", d.pedidos, [["N.º", p => p.id], ["Cliente", p => p.cliente], ["Detalle", p => p.detalle],
+      ["Total", p => "S/ " + p.total.toFixed(2), "num"]], "Todavía no hay pedidos.");
+    tabla("escalamientos", d.escalamientos, [["Caso", c => c.id], ["Motivo", c => c.motivo], ["Estado", c => c.estado]], "Ningún caso pendiente.");
+    tabla("llamadas", d.llamadas, [["Hora", l => l.creado_en.slice(11)], ["Herramienta", l => l.herramienta],
+      ["Datos", entrada], ["Resultado", l => l.error ? "error" : "ok"]], "Aparecerá aquí cuando consulte precios, pedidos o políticas.");
+  }
+  function mostrarIdeas() {
+    $("ideas").replaceChildren(...(box.children.length ? [] : IDEAS).map(t => {
+      const b = document.createElement("button"); b.type = "button"; b.textContent = t; b.onclick = () => enviar(t); return b;
+    }));
+  }
+  async function enviar(mensaje) {
+    if ($("enviar").disabled) return;
+    $("enviar").disabled = $("nueva").disabled = true;
+    agregar(mensaje, "cliente"); mostrarIdeas();
+    const espera = agregar("escribiendo…", "bot espera");
+    let texto = "No se pudo conectar con el servidor. Inténtalo de nuevo.";
+    try {
+      const r = await fetch("/chat", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ telefono, mensaje }) });
+      texto = r.ok ? (await r.json()).respuesta : `El servidor respondió con un error (${r.status}).`;
+    } catch {}
+    espera.remove(); agregar(texto, "bot");
+    $("enviar").disabled = $("nueva").disabled = false; $("t").focus();
+    cargarPanel();
+  }
+  $("f").addEventListener("submit", e => { e.preventDefault(); const m = $("t").value.trim(); if (m && !$("enviar").disabled) { $("t").value = ""; enviar(m); } });
+  $("nueva").addEventListener("click", async () => { await fetch("/chat/" + telefono, { method: "DELETE" }); box.replaceChildren(); mostrarIdeas(); });
+  (async () => {
+    for (const m of await (await fetch("/chat/" + telefono)).json()) agregar(m.texto, m.de);
+    mostrarIdeas(); cargarPanel();
+  })();
 </script>
 </body>
 </html>
